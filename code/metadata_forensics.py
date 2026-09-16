@@ -48,21 +48,50 @@ class DocumentMetadataForensics:
         except Exception as e:
             return {"error": str(e)}
 
+    def extract_png_text_chunks(self, image_path: str) -> Dict[str, str]:
+        """
+        Extracts PNG metadata chunks (tEXt/iTXt) commonly embedded by AI image generation UIs
+        (e.g., Automatic1111, ComfyUI, InvokeAI) which store prompts and sampler configs in img.info.
+        """
+        try:
+            with Image.open(image_path) as img:
+                info_dict = {}
+                for k, v in img.info.items():
+                    if isinstance(v, (str, int, float)):
+                        info_dict[str(k)] = str(v)
+                    elif isinstance(v, bytes):
+                        try:
+                            info_dict[str(k)] = v.decode("utf-8", errors="ignore")
+                        except Exception:
+                            pass
+                return info_dict
+        except Exception:
+            return {}
+
     def analyze_authenticity(self, image_path: str) -> Dict[str, Any]:
         """
-        Executes forensic heuristics against image metadata.
+        Executes forensic heuristics against image metadata (EXIF and PNG chunks).
         
         Returns:
             Dict containing suspicion score, flagged anomalies, and evidence breakdown.
         """
         exif = self.extract_exif(image_path)
+        png_chunks = self.extract_png_text_chunks(image_path)
         flags: List[str] = []
         suspicion_score = 0.0
 
-        # Heuristic 1: Complete absence of EXIF metadata in a supposed camera photo
+        # Heuristic 1: Inspect PNG Generation chunks (Automatic1111 / ComfyUI / NovelAI)
+        combined_chunks = " ".join(f"{k}: {v}" for k, v in png_chunks.items()).lower()
+        sd_indicators = ["negative prompt:", "steps:", "sampler:", "cfg scale:", "seed:", "clip skip:", "model hash:"]
+        if any(ind in combined_chunks for ind in sd_indicators) or "prompt" in png_chunks or "workflow" in png_chunks:
+            flags.append("AI_SYNTHESIS_CHUNK_DETECTED: Found AI generation parameters/workflow in PNG text chunks.")
+            suspicion_score += 0.95
+
+        # Heuristic 2: Complete absence of EXIF metadata in a supposed camera photo
         if not exif or "error" in exif:
-            flags.append("STRIPPED_OR_MISSING_METADATA: Authentic camera photos normally contain camera make/model tags.")
-            suspicion_score += 0.35
+            if suspicion_score < 0.9:
+                flags.append("STRIPPED_OR_MISSING_METADATA: Authentic camera photos normally contain camera make/model tags.")
+                suspicion_score += 0.35
         else:
             # Check software signature tags
             software = str(exif.get("Software", "")).lower()
@@ -81,11 +110,18 @@ class DocumentMetadataForensics:
                     flags.append(f"IMAGE_EDITING_SOFTWARE_DETECTED: Found '{tool}' in Software tag.")
                     suspicion_score += 0.40
 
-            # Heuristic 2: Check for presence of essential physical camera metadata
+            # Heuristic 3: Check for presence of essential physical camera metadata
             has_camera_hardware = "Make" in exif and "Model" in exif
             if not has_camera_hardware and suspicion_score < 0.8:
                 flags.append("NO_HARDWARE_SIGNATURE: Missing camera Make and Model tags.")
                 suspicion_score += 0.25
+
+            # Heuristic 4: Temporal inconsistency between capture and modification timestamps
+            orig_time = exif.get("DateTimeOriginal")
+            mod_time = exif.get("DateTime")
+            if orig_time and mod_time and str(orig_time) != str(mod_time):
+                flags.append(f"METADATA_TIMESTAMP_DIVERGENCE: Capture date ({orig_time}) differs from file modification date ({mod_time}).")
+                suspicion_score += 0.20
 
         normalized_score = min(round(suspicion_score, 2), 1.0)
 
@@ -94,5 +130,7 @@ class DocumentMetadataForensics:
             "suspicion_score": normalized_score,
             "verdict": "FLAGGED_FOR_MANUAL_REVIEW" if normalized_score >= 0.5 else "LIKELY_AUTHENTIC",
             "flags": flags,
-            "raw_metadata": exif
+            "raw_metadata": exif,
+            "png_chunks_found": list(png_chunks.keys())
         }
+
